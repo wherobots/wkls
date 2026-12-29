@@ -20,7 +20,8 @@ Example usage:
 from __future__ import annotations
 
 import difflib
-import re
+import keyword
+import unicodedata
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -287,10 +288,28 @@ _METHOD_FOR_SUBTYPE: dict[str, str] = {
 
 
 def _normalize_name(name: str | None) -> str:
-    """Lowercase + strip non-alphanumerics. Matches ``__getattr__`` input form."""
-    if not name:
-        return ""
-    return re.sub(r"[^a-z0-9]", "", name.lower())
+    """Lowercase, keeping only letters, marks and digits of any script.
+
+    Must match ``queries._normalized``.
+    """
+    return "".join(
+        c for c in (name or "").lower() if unicodedata.category(c)[0] in "LMN"
+    )
+
+
+def _is_typeable(attr: str) -> bool:
+    """True if ``wkls.<attr>`` is valid Python and reads as a place name."""
+    return (
+        attr.isidentifier()
+        and not keyword.iskeyword(attr)
+        # Python rewrites identifiers to NFKC when it reads them.
+        and unicodedata.normalize("NFKC", attr) == attr
+        and not hasattr(Wkl, attr)
+        and not any(
+            attr in table
+            for table in (_FIELD_REDIRECTS, _S1_REDIRECTS, _S2_REDIRECTS, _S3_REDIRECTS)
+        )
+    )
 
 
 def _chain_attr_for_row(row: dict[str, object]) -> str:
@@ -299,20 +318,22 @@ def _chain_attr_for_row(row: dict[str, object]) -> str:
     - country / dependency → lowercased ISO code (``us``, ``pr``)
     - region              → lowercased region suffix (``ca`` for ``US-CA``)
     - anything else       → normalized name_en / name_primary
+
+    A code that cannot be typed after a dot (``in``, ``id``, ``02``) gives
+    way to the name.
     """
     subtype = row.get("subtype")
     country = row.get("country") or ""
     region = row.get("region") or ""
+    name = _normalize_name(str(row.get("name_en") or row.get("name_primary") or ""))
     if subtype in ("country", "dependency"):
-        return country.lower()
-    if subtype == "region":
-        # region column is "US-CA"; return "ca"
-        if "-" in region:
-            return region.split("-", 1)[1].lower()
-        return region.lower()
-    # county / locality / localadmin: normalized name
-    name = row.get("name_en") or row.get("name_primary") or ""
-    return _normalize_name(str(name))
+        code = country.lower()
+    elif subtype == "region":
+        # region column is "US-CA"; use "ca"
+        code = region.split("-", 1)[-1].lower()
+    else:
+        return name
+    return name if _is_typeable(name) and not _is_typeable(code) else code
 
 
 def _build_error_hint(chain: list[str], suggestions: list[str]) -> str:
@@ -511,7 +532,7 @@ class Wkl(_GeometryMixin):
             the uppercased original string and ``False``.
         """
         df = _bootstrap.sedona.sql(
-            queries.COUNTRY_LOOKUP, params={"identifier": identifier}
+            queries.COUNTRY_LOOKUP, params={"identifier": _normalize_name(identifier)}
         )
         table = df.to_arrow_table()
         if table.num_rows == 0:
@@ -552,7 +573,7 @@ class Wkl(_GeometryMixin):
             params={
                 "country": self._country_iso,
                 "identifier": full_iso,
-                "name": identifier,
+                "name": _normalize_name(identifier),
             },
         )
         table = df.to_arrow_table()
@@ -700,11 +721,12 @@ class Wkl(_GeometryMixin):
 
         Behavior:
 
-        - Chain-mode: returns ``"wkls." + ".".join(self.chain)``.
-        - Result-mode with exactly one row: walks ``parent_id`` up and
-          emits the canonical chain (``wkls.<country>.<region>.<place>``),
-          using the same lowercase, space-stripped normalization that
-          ``__getattr__`` expects.
+        - Chain-mode: returns the chain itself.
+        - Result-mode with exactly one row: walks ``parent_id`` up to the
+          country. A walk too deep for a chain, or one that finds another
+          place, is replaced by a shorter chain.
+        - Where no chain finds exactly this row, returns
+          ``"wkls.by_id('<uuid>')"``.
         - Root ``Wkl``: returns ``"wkls"``.
 
         Raises:
@@ -714,14 +736,14 @@ class Wkl(_GeometryMixin):
             >>> wkls.us.ca.sanfrancisco.path
             'wkls.us.ca.sanfrancisco'
             >>> wkls.us.search("san bruno").path
-            'wkls.us.ca.sanbruno'
+            'wkls.us.ca.sanmateocounty.sanbruno'
         """
         # Chain-mode: we already have the chain.
-        if self.chain:
-            return "wkls" + "".join(f".{part}" for part in self.chain)
+        if self.chain and all(map(_is_typeable, self.chain)):
+            return ".".join(["wkls", *self.chain])
 
         # Root (no chain, no df): bare path.
-        if self._df is None:
+        if not self.chain and self._df is None:
             return "wkls"
 
         # Result-mode: must be a single row to have a single canonical path.
@@ -731,24 +753,39 @@ class Wkl(_GeometryMixin):
                 f".path requires a single-row Wkl; this one has {row_count} rows."
             )
 
-        # Walk up parent_id collecting chain attributes. Names are
-        # normalized to lowercase + no whitespace, matching __getattr__.
-        table = self._resolve().head(1).to_arrow_table()
-        row = {col: table.column(col)[0].as_py() for col in table.column_names}
+        # Walk up parent_id collecting chain attributes.
+        row = self._resolve().head(1).to_arrow_table().to_pylist()[0]
+        row_id = row["id"]
         parts: list[str] = []
-        # At most 4 hops (country → region → city). Defensive cap in case
-        # of a malformed parent chain.
-        for _ in range(5):
+        while row:
             parts.append(_chain_attr_for_row(row))
-            parent_id = row.get("parent_id")
-            if not parent_id:
-                break
-            parent = self._fetch_row(parent_id)
-            if not parent:
-                break
-            row = parent
+            row = self._fetch_row(row["parent_id"]) if row["parent_id"] else None
         parts.reverse()
-        return "wkls" + "".join(f".{p}" for p in parts)
+
+        # A chain holds country, region, optional parent and place, so a
+        # deeper walk is cut to that.
+        chains = [parts]
+        if len(parts) > 4:
+            chains = [parts[:2] + parts[-1:], parts[:2] + parts[-2:]]
+        elif len(parts) == 4:
+            chains.append(parts[:2] + parts[-1:])
+        for chain in chains:
+            if self._chain_finds(chain, row_id):
+                return ".".join(["wkls", *chain])
+        return f"wkls.by_id('{row_id}')"
+
+    @staticmethod
+    def _chain_finds(chain: list[str], row_id: str) -> bool:
+        """True if typing this chain finds exactly the row with this id."""
+        if not all(map(_is_typeable, chain)):
+            return False
+        place = Wkl()
+        try:
+            for part in chain:
+                place = getattr(place, part)
+        except ValueError:  # The parent in a 4-level chain is ambiguous.
+            return False
+        return [r["id"] for r in place.to_dicts()] == [row_id]
 
     @property
     def parent(self) -> Wkl:
@@ -935,7 +972,7 @@ class Wkl(_GeometryMixin):
             token = attr.replace("_", "").lower()
             if not self.chain:
                 token = _COUNTRY_ALIASES.get(token, token)
-            if token.isalnum():
+            if token and token == _normalize_name(token):
                 new_chain = self.chain + [token]
                 if len(new_chain) > 4:
                     raise ValueError(
@@ -1361,7 +1398,7 @@ class Wkl(_GeometryMixin):
 
         params: dict[str, str] = {}
         country_iso = self._country_iso
-        raw_country = self.chain[0]
+        raw_country = _normalize_name(self.chain[0])
 
         query = queries.COUNTRY_DEPENDENCY
         params["country"] = raw_country
@@ -1372,17 +1409,17 @@ class Wkl(_GeometryMixin):
                 params["country"] = country_iso
                 region_iso = country_iso + "-" + self.chain[1].upper()
                 params["region"] = region_iso
-                params["region_name"] = self.chain[1]
+                params["region_name"] = _normalize_name(self.chain[1])
             else:
                 query = queries.CITY_NO_REGION
                 params["country"] = country_iso
-                params["city"] = self.chain[1].lower()
+                params["city"] = _normalize_name(self.chain[1])
 
         if len(self.chain) > 2:
             query = queries.CITY
             params["country"] = country_iso
             params["region"] = self._region_iso
-            params["city"] = self.chain[2]
+            params["city"] = _normalize_name(self.chain[2])
 
         if len(self.chain) > 3:
             if not self._parent_id:
@@ -1392,7 +1429,7 @@ class Wkl(_GeometryMixin):
                 )
             query = queries.CHILDREN_BY_PARENT
             params["parent_id"] = self._parent_id
-            params["name"] = self.chain[3]
+            params["name"] = _normalize_name(self.chain[3])
 
         return query, params
 
@@ -1442,7 +1479,7 @@ class Wkl(_GeometryMixin):
             return []
 
         # Normalize search term to match how chainable names are stored
-        search_term = re.sub(r"[^a-zA-Z0-9]", "", failed_name.lower())
+        search_term = _normalize_name(failed_name)
 
         # Determine which query to use based on chain level
         use_distance_filter = False

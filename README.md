@@ -164,7 +164,7 @@ wkls.us.ca.sanfrancisco.parent          # California
 wkls.us.ca.sanfrancisco.parent.parent   # United States
 ```
 
-Every single-row `Wkl` has a `.path` that round-trips to the dot chain:
+Every single-row `Wkl` has a `.path` that leads back to the same place:
 
 ```python
 wkls.us.ca.sanfrancisco.path            # 'wkls.us.ca.sanfrancisco'
@@ -173,6 +173,9 @@ resolved = wkls.us.ca.search("oakland")
 resolved.path                            # 'wkls.us.ca.alamedacounty.oakland'
 eval(resolved.path).wkt() == resolved.wkt()   # True
 ```
+
+Paths keep accents and non-Latin letters (`wkls.de.by.würzburg`). When names
+alone cannot tell two places apart, `.path` is `wkls.by_id('<uuid>')`.
 
 ### Pinning an Overture version
 

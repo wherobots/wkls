@@ -16,8 +16,8 @@ Chain depth maps to the admin hierarchy (max 3 for unambiguous cases):
     wkls.<country>.<region>                # state / province
     wkls.<country>.<region>.<city>         # county / locality / localadmin
 
-Names are lowercased with non-alphanumerics stripped; ISO codes work
-too: wkls.us, wkls.unitedstates, wkls.us.ca, wkls.us.california.
+Names are lowercased, keeping only letters and digits of any script
+(wkls.de.by.würzburg, accent included); ISO codes work too: wkls.us, wkls.unitedstates, wkls.us.ca, wkls.us.california.
 Underscores are ignored (wkls.us.ca.san_francisco), so ISO codes that
 are Python keywords take a trailing one: wkls.in_, wkls.us.or_ (the
 names work too: wkls.india, wkls.us.oregon). The colloquial codes uk,
@@ -72,8 +72,9 @@ from Overture on S3 and is not cached. Output runs from ~20 KB (a city)
 to >1 MB (a large state); check len() before printing. For more than
 one row, call .to_arrow_table() once instead of looping.
 
-Navigation — .parent walks up one level; .path returns the canonical
-dot-chain string that round-trips via eval:
+Navigation — .parent walks up one level; .path returns a string
+that evals back to the same place, or wkls.by_id('<uuid>') when names
+cannot tell two places apart:
 
     wkls.us.ca.sanfrancisco.parent         # → California
     wkls.us.ca.sanfrancisco.path           # 'wkls.us.ca.sanfrancisco'

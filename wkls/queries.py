@@ -5,6 +5,16 @@ This module contains all SQL queries used by the wkls library for querying
 the Overture Maps dataset via SedonaDB.
 """
 
+
+def _normalized(column: str) -> str:
+    """SQL form of ``core._normalize_name``: lowercase letters and digits only.
+
+    Lookup, search, ``dir()`` and suggestions all use it, so a name that one
+    of them prints is a name that the others accept.
+    """
+    return rf"LOWER(REGEXP_REPLACE({column}, '[^\pL\pM\pN]', '', 'g'))"
+
+
 # Initialization query for SedonaDB
 INITIALIZATION = """
     SET datafusion.execution.parquet.pushdown_filters = true
@@ -18,35 +28,35 @@ INITIALIZATION = """
 METADATA_COLUMNS = "id, country, region, subtype, name_primary, name_en, parent_id"
 GEOMETRY_COLUMNS = "* EXCLUDE(geometry), ST_AsBinary(geometry) AS geometry"
 
-COUNTRY_DEPENDENCY = """
-    SELECT {columns} FROM {table}
+COUNTRY_DEPENDENCY = f"""
+    SELECT {{columns}} FROM {{table}}
     WHERE subtype IN ('country', 'dependency')
       AND (
         country ILIKE $country
-        OR REPLACE(name_en, ' ', '') ILIKE REPLACE($country, ' ', '')
-        OR REPLACE(name_primary, ' ', '') ILIKE REPLACE($country, ' ', '')
+        OR {_normalized("name_en")} = $country
+        OR {_normalized("name_primary")} = $country
       )
 """
 
-REGION = """
-    SELECT {columns} FROM {table}
+REGION = f"""
+    SELECT {{columns}} FROM {{table}}
     WHERE country ILIKE $country
       AND subtype = 'region'
       AND (
         region ILIKE $region
-        OR REPLACE(name_en, ' ', '') ILIKE REPLACE($region_name, ' ', '')
-        OR REPLACE(name_primary, ' ', '') ILIKE REPLACE($region_name, ' ', '')
+        OR {_normalized("name_en")} = $region_name
+        OR {_normalized("name_primary")} = $region_name
       )
 """
 
-COUNTRY_LOOKUP = """
+COUNTRY_LOOKUP = f"""
     SELECT DISTINCT country AS iso
     FROM wkls
     WHERE subtype IN ('country', 'dependency')
       AND (
         country ILIKE $identifier
-        OR REPLACE(name_en, ' ', '') ILIKE REPLACE($identifier, ' ', '')
-        OR REPLACE(name_primary, ' ', '') ILIKE REPLACE($identifier, ' ', '')
+        OR {_normalized("name_en")} = $identifier
+        OR {_normalized("name_primary")} = $identifier
       )
     LIMIT 1
 """
@@ -58,15 +68,15 @@ COUNTRY_HAS_REGIONS = """
       LIMIT 1
 """
 
-REGION_LOOKUP = """
+REGION_LOOKUP = f"""
     SELECT DISTINCT region AS iso
     FROM wkls
     WHERE country = $country
       AND subtype = 'region'
       AND (
         region ILIKE $identifier
-        OR REPLACE(name_en, ' ', '') ILIKE REPLACE($name, ' ', '')
-        OR REPLACE(name_primary, ' ', '') ILIKE REPLACE($name, ' ', '')
+        OR {_normalized("name_en")} = $name
+        OR {_normalized("name_primary")} = $name
       )
     LIMIT 1
 """
@@ -81,35 +91,35 @@ ROW_BY_ID = """
 # Children of a resolved row (4-level chain parent narrower).
 # Matches by parent_id AND location name. parent_id self-references
 # another row's ``id`` within the bundled metadata.
-CHILDREN_BY_PARENT = """
-    SELECT {columns} FROM {table}
+CHILDREN_BY_PARENT = f"""
+    SELECT {{columns}} FROM {{table}}
     WHERE parent_id = $parent_id
       AND (
-        REPLACE(name_primary, ' ', '') ILIKE REPLACE($name, ' ', '')
-        OR REPLACE(name_en, ' ', '') ILIKE REPLACE($name, ' ', '')
+        {_normalized("name_primary")} = $name
+        OR {_normalized("name_en")} = $name
       )
 """
 
-CITY = """
-    SELECT {columns} FROM {table}
+CITY = f"""
+    SELECT {{columns}} FROM {{table}}
     WHERE country ILIKE $country
       AND region ILIKE $region
       AND subtype IN ('county', 'locality', 'localadmin')
       AND (
-        REPLACE(name_primary, ' ', '') ILIKE REPLACE($city, ' ', '')
+        {_normalized("name_primary")} = $city
         OR
-        REPLACE(name_en, ' ', '') ILIKE REPLACE($city, ' ', '')
+        {_normalized("name_en")} = $city
     )
 """
 
-CITY_NO_REGION = """
-    SELECT {columns} FROM {table}
+CITY_NO_REGION = f"""
+    SELECT {{columns}} FROM {{table}}
     WHERE country ILIKE $country
       AND subtype IN ('county', 'locality', 'localadmin')
       AND (
-        REPLACE(name_primary, ' ', '') ILIKE REPLACE($city, ' ', '')
+        {_normalized("name_primary")} = $city
         OR
-        REPLACE(name_en, ' ', '') ILIKE REPLACE($city, ' ', '')
+        {_normalized("name_en")} = $city
     )
 """
 
@@ -144,9 +154,7 @@ SUGGEST_REGION = """
 
 # Common expression for normalizing names to chainable format.
 # Used by city-level suggestions, dir() queries, and search().
-_CHAINABLE_NAME_EXPR = (
-    "LOWER(REGEXP_REPLACE(COALESCE(name_en, name_primary), '[^a-zA-Z0-9]', '', 'g'))"
-)
+_CHAINABLE_NAME_EXPR = _normalized("COALESCE(name_en, name_primary)")
 
 # --- dir() queries (for Wkl.__dir__ introspection) ---
 
@@ -193,13 +201,12 @@ DIR_REGIONS = f"""
 # Each level scans all entities in its chain scope (any subtype), matching
 # the query substring against name_primary and name_en.
 
-# Normalized-name match: lowercase + strip non-alphanumerics on both sides
-# so users can search with the same form they'd type in dot-access
+# Normalized-name match on both sides, so users can search with the same form they'd type in dot-access
 # (e.g. ``search("sanfrancisco")`` finds "San Francisco"). The query is
 # pre-normalized in Python before substitution.
 _SEARCH_NAME_MATCH = (
-    "LOWER(REGEXP_REPLACE(name_primary, '[^a-zA-Z0-9]', '', 'g')) LIKE '%' || $query || '%'\n"
-    "      OR LOWER(REGEXP_REPLACE(name_en, '[^a-zA-Z0-9]', '', 'g')) LIKE '%' || $query || '%'"
+    f"{_normalized('name_primary')} LIKE '%' || $query || '%'\n"
+    f"      OR {_normalized('name_en')} LIKE '%' || $query || '%'"
 )
 
 SEARCH_ROOT = f"""
