@@ -201,8 +201,8 @@ def test_diacritic_english_fallback():
 
 @pytest.mark.xfail(
     reason=(
-        "'São Paulo' ILIKE 'saopaulo' is FALSE because ILIKE is "
-        "case-insensitive but not accent-insensitive."
+        "Names keep their accents, so São Paulo is found as 'sãopaulo' "
+        "but not as 'saopaulo'."
     ),
     strict=True,
 )

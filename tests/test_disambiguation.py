@@ -15,7 +15,7 @@ from __future__ import annotations
 import pytest
 
 import wkls
-from wkls import Wkl
+from wkls import Wkl, _bootstrap
 from wkls.core import AmbiguousLocationError
 
 # ---------- AmbiguousLocationError ----------
@@ -216,6 +216,44 @@ def test_path_on_single_row_search_result_walks_parent_id():
     oakland = wkls.us.ca.search("oakland")
     assert len(oakland) == 1
     assert oakland.path == "wkls.us.ca.alamedacounty.oakland"
+
+
+@pytest.mark.parametrize(
+    ("country", "region", "name", "path"),
+    [
+        ("US", "US-OH", "St. Louisville", "wkls.us.oh.stlouisville"),
+        ("DE", "DE-BY", "Würzburg", "wkls.de.by.würzburg"),
+        ("CN", "CN-HA", "淮阳区", "wkls.cn.ha.zhoukou.淮阳区"),
+        # Five levels up to the country, but a chain holds four.
+        ("FR", "FR-ARA", "Dienne", "wkls.fr.ara.dienne"),
+        # "id", "in" and "02" cannot be typed after a dot.
+        ("US", "US-ID", "Gooding County", "wkls.us.idaho.goodingcounty"),
+        ("IN", "IN-MH", "Pune", "wkls.india.mh.punedistrict"),
+        ("AD", "AD-02", "el Vilar", "wkls.ad.canillo.elvilar"),
+    ],
+)
+def test_path_leads_back_to_the_same_place(country, region, name, path):
+    row = _bootstrap.sedona.sql(
+        "SELECT id FROM wkls WHERE country = $c AND region = $r AND name_primary = $n "
+        "AND subtype IN ('county', 'locality', 'localadmin') ORDER BY id LIMIT 1",
+        params={"c": country, "r": region, "n": name},
+    ).to_arrow_table()
+    row_id = row.column("id")[0].as_py()
+
+    assert wkls.by_id(row_id).path == path
+    assert [r["id"] for r in eval(path).to_dicts()] == [row_id]
+
+
+def test_path_falls_back_to_by_id_when_names_cannot_tell_places_apart():
+    """Tyrone, PA is a borough and a township in one county."""
+    for place in wkls.us.pa.blaircounty.tyrone:
+        row_id = place.to_dicts()[0]["id"]
+        assert place.path == f"wkls.by_id('{row_id}')"
+
+
+def test_path_of_a_chain_can_be_typed():
+    assert getattr(wkls, "in").path == "wkls.india"
+    assert getattr(wkls.us, "or").path == "wkls.us.oregon"
 
 
 # ---------- Chain depth 4 (parent narrower) ----------
